@@ -1,0 +1,120 @@
+title: Suspicious Process Accessing LSASS Memory
+id: a18e0862-fab-4cd1-b2f2-9c4c8e47a51d
+status: stable
+description: >
+  Detects non-system processes opening handles to LSASS with memory-read permissions.
+  This is the primary behavioral signal for credential dumping tools such as Mimikatz,
+  ProcDump, and Cobalt Strike Beacon. Any credential dumper must obtain a handle to
+  lsass.exe before it can read memory or write a minidump.
+references:
+  - https://attack.mitre.org/techniques/T1003/001/
+  - https://github.com/gentilkiwi/mimikatz
+  - https://learn.microsoft.com/en-us/sysinternals/downloads/procdump
+author: Amin Jlassi — Yeshiva University DFIR Research
+date: 2025/10/16
+modified: 2025/10/16
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+
+logsource:
+  product: windows
+  service: sysmon
+
+detection:
+  selection_process_access:
+    EventID: 10  # Sysmon ProcessAccess
+    TargetImage|endswith: '\lsass.exe'
+    GrantedAccess|contains:
+      - '0x1410'   # PROCESS_VM_READ | PROCESS_QUERY_INFORMATION (most common)
+      - '0x1010'   # PROCESS_VM_READ
+      - '0x1438'   # Vendor/tool-specific combinations
+      - '0x143a'
+
+  # Reduce noise from known-good system/management binaries
+  filter_legit_system_images:
+    SourceImage|endswith:
+      - '\svchost.exe'
+      - '\taskmgr.exe'
+      - '\vmtoolsd.exe'
+    SourceImage|startswith:
+      - 'C:\Windows\System32\'
+      - 'C:\Windows\SysWOW64\'
+      - 'C:\Program Files\'
+      - 'C:\Program Files (x86)\'
+
+  # Security agents that routinely inspect LSASS
+  filter_security_stacks:
+    SourceImage|contains:
+      - '\Defender\'
+      - '\CrowdStrike\'
+      - '\SentinelOne\'
+      - '\Trend Micro\'
+      - '\CarbonBlack\'
+      - '\Sophos\'
+      - '\McAfee\'
+
+  # Allowlist by trusted signer (preferred over path-only filtering)
+  filter_known_signers:
+    SourceImageSigned: 'true'
+    SourceImageSigner|contains:
+      - 'Microsoft Windows'
+      - 'Microsoft Corporation'
+      - 'VMware'
+      - 'Cisco'
+      - 'CrowdStrike, Inc.'
+      - 'Tanium Inc.'
+      - 'CyberArk Software Ltd.'
+      # Add your estate-specific trusted signers here
+
+  condition: selection_process_access and not 1 of filter_*
+
+fields:
+  - UtcTime
+  - SourceImage
+  - SourceProcessGuid
+  - SourceProcessId
+  - SourceUser
+  - SourceImageSigned
+  - SourceImageSigner
+  - TargetImage
+  - TargetProcessGuid
+  - TargetProcessId
+  - GrantedAccess
+  - CallTrace
+
+falsepositives:
+  - EDR/AV/DLP agents that inspect LSASS memory
+  - Backup/management tools and VSS writers
+  - Legitimate admin utilities (e.g., Task Manager, Process Explorer) depending on policy
+
+level: high
+
+# ─── Tuning Notes ────────────────────────────────────────────────────────────
+#
+# 1. BASELINE FIRST
+#    Run in detect-only for 1–2 weeks to observe legitimate LSASS access by role
+#    (workstations vs servers, jump hosts, admin tools) before enforcing alerts.
+#
+# 2. PREFER SIGNER-BASED ALLOWLISTS
+#    Approve EDR/backup agents by publisher certificate and canonical path.
+#    If using hashes, correlate ProcessAccess (EventID 10) with ProcessCreate
+#    (EventID 1) via SourceProcessGuid to retrieve signature and hash data.
+#
+# 3. CORROBORATE WITH ADJACENT SIGNALS
+#    - EventID 4688: process creation — expose command lines like
+#      "comsvcs.dll, MiniDump ..." or "procdump ... lsass"
+#    - Sysmon EventID 7 (ImageLoad): spot rundll32.exe loading comsvcs.dll
+#    - Sysmon EventID 11 (FileCreate): catch sudden creation of large .dmp files
+#
+# 4. TUNE BY CONTEXT
+#    Suppress taskmgr.exe on user workstations; keep high signal on servers.
+#    Raise severity on systems with RunAsPPL/Credential Guard enforced — any
+#    successful non-PPL access on those hosts is highly suspicious.
+#
+# 5. STACK AND ESCALATE
+#    Increase confidence when multiple LSASS access attempts occur from the
+#    same host/user in a short window, or when access is followed by minidump
+#    creation or outbound transfer activity.
+#
+# ─────────────────────────────────────────────────────────────────────────────
